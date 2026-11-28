@@ -48,6 +48,7 @@
 - [Lab 42 – Run Privileged Applications and Manage SCC](#lab-42-run-privileged-applications-and-manage-scc)
 - [Lab 43 – Configure Application Access to Kubernetes APIs](#lab-43-configure-application-access-to-kubernetes-apis)
 - [Lab 44 – Create and Manage Kubernetes CronJobs](#lab-44-create-and-manage-kubernetes-cronjobs)
+- [Lab 45 – Cluster Resource Quotas](#lab-45-cluster-resource-quotas)
 
 ---
 
@@ -3972,3 +3973,102 @@ oc delete project ex280-cron
 - `Allow` permits concurrent Jobs; `Replace` replaces an active Job with a new one.
 - History limits control how many finished Job objects are retained.
 - A CronJob creates Jobs; each Job creates one or more Pods.
+
+---
+
+### Cluster-Scoped Resource Management
+
+<a id="lab-45-cluster-resource-quotas"></a>
+## Lab 45 – Cluster Resource Quotas
+
+**Objective:** Configure a ClusterResourceQuota to limit total resource consumption across multiple projects owned by a specific user or matching a project label.
+
+**Task details:**
+1. Create two new projects: `team-alpha-dev` and `team-alpha-test`, both labelled `team=alpha`.
+2. Create a `ClusterResourceQuota` named `alpha-cluster-quota` that applies to all projects with the label `team=alpha`.
+3. Set the following hard limits across all matching projects combined:
+   - Total CPU requests: `1` core (`1000m`)
+   - Total CPU limits: `2` cores (`2000m`)
+   - Total memory requests: `1Gi`
+   - Total memory limits: `2Gi`
+   - Maximum number of Pods: `6`
+4. Deploy a sample application in `team-alpha-dev` with resource requests and limits, and verify that the `ClusterResourceQuota` tracks usage across both namespaces.
+5. Verify that exceeding the combined quota across the two projects is blocked.
+6. Clean up all test resources.
+
+**Solution**
+
+**Step 1 – Create and label the projects**
+```bash
+oc new-project team-alpha-dev
+oc new-project team-alpha-test
+
+oc label namespace team-alpha-dev team=alpha
+oc label namespace team-alpha-test team=alpha
+```
+
+**Step 2 – Create the ClusterResourceQuota**
+```bash
+oc create clusterquota alpha-cluster-quota \
+  --project-label-selector=team=alpha \
+  --hard=requests.cpu=1,limits.cpu=2,requests.memory=1Gi,limits.memory=2Gi,pods=6
+```
+
+*(Alternative for selecting projects by owner/requester annotation instead of a label:)*
+```bash
+# oc create clusterquota alice-cluster-quota \
+#   --project-annotation-selector=openshift.io/requester=alice \
+#   --hard=pods=10,requests.memory=2Gi
+```
+
+**Step 3 – Inspect the ClusterResourceQuota**
+```bash
+oc get clusterresourcequota
+oc describe clusterresourcequota alpha-cluster-quota
+```
+
+**Step 4 – Deploy workloads and verify combined usage**
+```bash
+oc create deployment app-dev --image=nginxinc/nginx-unprivileged:stable --replicas=3 -n team-alpha-dev
+oc set resources deployment/app-dev \
+  --requests=cpu=200m,memory=256Mi \
+  --limits=cpu=400m,memory=512Mi \
+  -n team-alpha-dev
+
+oc describe clusterresourcequota alpha-cluster-quota
+```
+
+Notice that `Status` reports aggregated usage across all namespaces matching `team=alpha` (currently 3 Pods, `600m` CPU requests, `768Mi` memory requests).
+
+**Step 5 – Test enforcement in the second project**
+```bash
+oc create deployment app-test --image=nginxinc/nginx-unprivileged:stable --replicas=4 -n team-alpha-test
+oc set resources deployment/app-test \
+  --requests=cpu=200m,memory=256Mi \
+  --limits=cpu=400m,memory=512Mi \
+  -n team-alpha-test
+
+oc get events -n team-alpha-test --sort-by=.lastTimestamp | grep -i quota
+```
+
+Because `team-alpha-dev` already uses 3 of the 6 allowed Pods (and `768Mi` of `1Gi` memory requests), `team-alpha-test` cannot schedule all 4 additional Pods.
+
+**Step 6 – Cleanup**
+```bash
+oc delete clusterresourcequota alpha-cluster-quota
+oc delete project team-alpha-dev team-alpha-test
+```
+
+### Key Concepts
+
+| Concept / Command | Purpose |
+|---|---|
+| `ResourceQuota` | Limits total resource consumption within a **single** namespace/project. |
+| `ClusterResourceQuota` | Limits total resource consumption across **multiple** projects matching a selector. |
+| `--project-label-selector` | Selects target projects based on namespace labels (e.g. `team=alpha`). |
+| `--project-annotation-selector` | Selects target projects based on annotations (e.g. `openshift.io/requester=alice`). |
+
+**EX280 Exam Tips:**
+- Use `oc get clusterresourcequota` (or `oc get clusterquota`) to list cluster-wide quotas.
+- Read the exam task carefully to see whether the quota should target a **user** (`--project-annotation-selector=openshift.io/requester=<username>`) or a **label** (`--project-label-selector=<key>=<value>`).
+- A `ClusterResourceQuota` is cluster-scoped, so do not pass `-n <namespace>` when creating or inspecting it.
